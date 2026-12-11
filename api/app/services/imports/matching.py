@@ -135,7 +135,9 @@ def assign_fuzzy_matches(
     for idx, (_obj, trans_date, amount, description) in indexed:
         best: tuple[tuple[Decimal, int, int], LedgerRow] | None = None
         for tx in pool:
-            if tx.id in used:
+            # Already linked to an import. Merge would be rejected, so this
+            # charge stays unmatched and can be accepted or skipped on its own.
+            if tx.id in used or tx.already_imported:
                 continue
             scored = score_match(
                 trans_date=trans_date,
