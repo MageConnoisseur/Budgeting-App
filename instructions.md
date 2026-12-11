@@ -475,6 +475,8 @@ Do **not** auto-merge on amount + date alone. Two real $12 coffees on the same d
 
 One logged row matches at most one imported row. If two logged amounts are similarly close to the same posted total (within 2 percentage points, and the dates do not pick a nearer day), leave the row unmatched rather than guess. When two posted amounts could fit one log, prefer the gap closer to 20%. Merge still replaces the logged amount with the posted amount.
 
+A tracker entry that already carries an import identity is not a match target, for rounding or for a tip. Merge cannot attach a second charge to it, so the inbox leaves that charge unmatched instead of offering a merge that would fail.
+
 Inbox actions:
 
 | Action | When |

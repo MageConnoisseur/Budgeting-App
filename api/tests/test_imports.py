@@ -530,6 +530,132 @@ def test_gasoline_issuer_follows_other_fuel_merchants(
     assert chevron["category_source"] == "issuer"
 
 
+def test_keep_both_does_not_offer_the_imported_row_as_the_next_merge(
+    auth_headers: dict[str, str],
+) -> None:
+    """A second similar charge must still merge into the manual entry.
+
+    Keep both stores the posted amount on a new row. That row is closer to the
+    next charge than the original log is, and merge would reject it because it
+    is already linked to an import.
+    """
+    h = auth_headers
+    groceries = client.post(
+        "/api/categories",
+        headers=h,
+        json={"kind": "expense", "name": "Groceries"},
+    ).json()
+    manual = client.post(
+        "/api/transactions",
+        headers=h,
+        json={
+            "category_id": groceries["id"],
+            "amount": "40.00",
+            "date": "2026-08-02",
+            "note": "Costco",
+        },
+    )
+    assert manual.status_code == 201, manual.text
+    manual_id = manual.json()["id"]
+    csv = b"""Trans. Date,Post Date,Description,Amount,Category
+08/02/2026,08/03/2026,COSTCO WHSE #123,40.10,Supermarkets
+08/03/2026,08/04/2026,COSTCO WHSE #999,40.90,Supermarkets
+"""
+    committed = client.post(
+        "/api/imports",
+        headers=h,
+        files={"file": ("Discover-two-costco.csv", BytesIO(csv), "text/csv")},
+        data={"date_from": "2026-08-01", "date_to": "2026-08-31"},
+    )
+    assert committed.status_code == 200, committed.text
+    items = committed.json()["inbox"]["items"]
+    first = next(i for i in items if i["description"].endswith("#123"))
+    second = next(i for i in items if i["description"].endswith("#999"))
+    assert first["matched_transaction"]["id"] == manual_id
+    assert second["matched_transaction"] is None
+
+    kept = client.post(
+        f"/api/imports/candidates/{first['id']}/accept",
+        headers=h,
+        json={"category_id": groceries["id"]},
+    )
+    assert kept.status_code == 200, kept.text
+
+    leftover = client.get("/api/imports/inbox", headers=h).json()["items"]
+    assert len(leftover) == 1
+    assert leftover[0]["id"] == second["id"]
+    assert leftover[0]["matched_transaction"]["id"] == manual_id
+
+    merged = client.post(
+        f"/api/imports/candidates/{second['id']}/merge",
+        headers=h,
+        json={"transaction_id": manual_id},
+    )
+    assert merged.status_code == 200, merged.text
+    updated = client.get(f"/api/transactions/{manual_id}", headers=h).json()
+    assert Decimal(updated["amount"]) == Decimal("40.90")
+
+
+def test_accept_prefills_sibling_labels_without_a_query_per_row(
+    auth_headers: dict[str, str],
+) -> None:
+    h = auth_headers
+    groceries = client.post(
+        "/api/categories",
+        headers=h,
+        json={"kind": "expense", "name": "Groceries"},
+    ).json()
+    household = client.post(
+        "/api/categories",
+        headers=h,
+        json={"kind": "expense", "name": "Household"},
+    ).json()
+    lines = ["Trans. Date,Post Date,Description,Amount,Category"]
+    for i in range(36):
+        day = (i % 27) + 1
+        lines.append(
+            f"08/{day:02d}/2026,08/{day:02d}/2026,VENDOR{i:02d} MARKET,{20 + i}.25,Supermarkets"
+        )
+    committed = client.post(
+        "/api/imports",
+        headers=h,
+        files={"file": ("Discover-many.csv", BytesIO("\n".join(lines).encode()), "text/csv")},
+        data={"date_from": "2026-08-01", "date_to": "2026-08-31"},
+    )
+    assert committed.status_code == 200, committed.text
+    inbox = committed.json()["inbox"]["items"]
+    assert len(inbox) == 36
+    chosen = inbox[0]
+
+    from sqlalchemy import event
+
+    from app.database import engine
+
+    statements: list[str] = []
+
+    def before_cursor_execute(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", before_cursor_execute)
+    try:
+        accepted = client.post(
+            f"/api/imports/candidates/{chosen['id']}/accept",
+            headers=h,
+            json={"category_id": household["id"]},
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", before_cursor_execute)
+    assert accepted.status_code == 200, accepted.text
+    # Auth, the insert, and a couple of batched prefill lookups. A per-row
+    # merchant lookup for the other 35 charges would be well past this.
+    assert len(statements) < 45, len(statements)
+
+    leftover = client.get("/api/imports/inbox", headers=h).json()["items"]
+    assert len(leftover) == 35
+    assert all(row["category_id"] == household["id"] for row in leftover)
+    assert groceries["id"] != household["id"]
+
+
 def test_gas_category_name_guesses_gasoline_label(
     auth_headers: dict[str, str],
 ) -> None:
