@@ -370,6 +370,16 @@ def test_tip_gap_prefers_the_nearer_day_and_skips_imported_rows() -> None:
     )
 
 
+def test_rounding_match_skips_already_imported_rows() -> None:
+    linked = _dining("42.00", "Costco", imported=True)
+    manual = _dining("42.00", "Costco")
+    posted = (None, date(2026, 8, 2), Decimal("42.18"), "COSTCO WHSE #123")
+    assert assign_inbox_matches([posted], [linked]) == {}
+    assigned = assign_inbox_matches([posted], [linked, manual])
+    assert set(assigned) == {0}
+    assert assigned[0].transaction_id == manual.id
+
+
 def test_rounding_match_keeps_a_row_from_the_tip_pass() -> None:
     manual = _dining("42.00", "Costco")
     assigned = assign_inbox_matches(

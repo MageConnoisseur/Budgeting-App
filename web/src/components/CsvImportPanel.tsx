@@ -27,6 +27,37 @@ function inRange(iso: string, from: string, to: string) {
   return true
 }
 
+const SYNC_DELAY_MS = 40
+
+function focusImportNeighbor(from: HTMLElement | null) {
+  const row = from?.closest('tr')
+  const neighbor =
+    (row?.nextElementSibling as HTMLElement | null) ??
+    (row?.previousElementSibling as HTMLElement | null)
+  const button = neighbor?.querySelector('button')
+  if (button instanceof HTMLElement) button.focus({ preventScroll: true })
+}
+
+function insertByOrder(
+  items: ImportCandidate[],
+  row: ImportCandidate,
+  order: string[],
+) {
+  if (items.some((item) => item.id === row.id)) return items
+  const rank = order.indexOf(row.id)
+  const next = items.slice()
+  if (rank < 0) {
+    next.unshift(row)
+    return next
+  }
+  const at = next.findIndex((item) => {
+    const itemRank = order.indexOf(item.id)
+    return itemRank < 0 || itemRank > rank
+  })
+  next.splice(at < 0 ? next.length : at, 0, row)
+  return next
+}
+
 export function CsvImportPanel({
   categories,
   onLedgerChange,
@@ -51,7 +82,15 @@ export function CsvImportPanel({
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
-  const [rowBusy, setRowBusy] = useState<string | null>(null)
+  const alive = useRef(true)
+  const orderRef = useRef<string[]>([])
+  const pendingIds = useRef(new Set<string>())
+  const hiddenIds = useRef(new Set<string>())
+  const ledgerDirty = useRef(false)
+  const syncTimer = useRef<number | null>(null)
+  const refreshGen = useRef(0)
+  const onLedgerChangeRef = useRef(onLedgerChange)
+  onLedgerChangeRef.current = onLedgerChange
 
   const seedCategories = useCallback(
     (items: ImportCandidate[]) => {
@@ -81,19 +120,50 @@ export function CsvImportPanel({
     [expenseCats, lastCategory],
   )
 
-  const loadInbox = useCallback(async () => {
+  const seedRef = useRef(seedCategories)
+  seedRef.current = seedCategories
+
+  const loadInbox = useCallback(async (opts?: { background?: boolean }) => {
+    const gen = ++refreshGen.current
     try {
       const list = await importApi.listImportInbox()
-      setError(null)
-      setInbox(list.items)
-      seedCategories(list.items)
+      if (!alive.current || gen !== refreshGen.current) return
+      orderRef.current = list.items.map((item) => item.id)
+      for (const id of [...hiddenIds.current]) {
+        if (!list.items.some((item) => item.id === id)) hiddenIds.current.delete(id)
+      }
+      setInbox(list.items.filter((item) => !hiddenIds.current.has(item.id)))
+      seedRef.current(list.items)
+      if (!opts?.background) setError(null)
     } catch (e) {
+      if (!alive.current || gen !== refreshGen.current) return
       setError(e instanceof ApiError ? e.detail : 'Failed to load import inbox')
     }
-  }, [seedCategories])
+  }, [])
+
+  const scheduleSync = useCallback(() => {
+    if (syncTimer.current != null) window.clearTimeout(syncTimer.current)
+    syncTimer.current = window.setTimeout(() => {
+      syncTimer.current = null
+      if (!alive.current) return
+      if (pendingIds.current.size > 0) {
+        scheduleSync()
+        return
+      }
+      const refreshLedger = ledgerDirty.current
+      ledgerDirty.current = false
+      void loadInbox({ background: true })
+      if (refreshLedger) onLedgerChangeRef.current()
+    }, SYNC_DELAY_MS)
+  }, [loadInbox])
 
   useEffect(() => {
+    alive.current = true
     void loadInbox()
+    return () => {
+      alive.current = false
+      if (syncTimer.current != null) window.clearTimeout(syncTimer.current)
+    }
   }, [loadInbox])
 
   const rangedCount = useMemo(() => {
@@ -134,7 +204,16 @@ export function CsvImportPanel({
     setError(null)
     try {
       const result = await importApi.commitImport(file, dateFrom, dateTo)
-      setInbox(result.inbox.items)
+      refreshGen.current += 1
+      orderRef.current = result.inbox.items.map((item) => item.id)
+      for (const id of [...hiddenIds.current]) {
+        if (!result.inbox.items.some((item) => item.id === id)) {
+          hiddenIds.current.delete(id)
+        }
+      }
+      setInbox(
+        result.inbox.items.filter((item) => !hiddenIds.current.has(item.id)),
+      )
       seedCategories(result.inbox.items)
       const batch = result.batch
       const bits = [
@@ -168,54 +247,69 @@ export function CsvImportPanel({
     return categoryById[id] || lastCategory || expenseCats[0]?.id || ''
   }
 
-  async function onAccept(row: ImportCandidate) {
+  // Hide the row before the server answers. Merge and Keep both used to stay
+  // put until the inbox and the tracker had both reloaded.
+  async function resolveRow(
+    row: ImportCandidate,
+    button: HTMLElement | null,
+    run: () => Promise<unknown>,
+    opts: { ledger: boolean; failure: string; onSuccess?: () => void },
+  ) {
+    if (pendingIds.current.has(row.id)) return
+    focusImportNeighbor(button)
+    pendingIds.current.add(row.id)
+    hiddenIds.current.add(row.id)
+    setInbox((items) => items.filter((item) => item.id !== row.id))
+    setError(null)
+    try {
+      await run()
+      pendingIds.current.delete(row.id)
+      if (!alive.current) return
+      touchedIds.current.delete(row.id)
+      opts.onSuccess?.()
+      if (opts.ledger) ledgerDirty.current = true
+      scheduleSync()
+    } catch (e) {
+      pendingIds.current.delete(row.id)
+      hiddenIds.current.delete(row.id)
+      if (!alive.current) return
+      setInbox((items) => insertByOrder(items, row, orderRef.current))
+      setError(e instanceof ApiError ? e.detail : opts.failure)
+    }
+  }
+
+  function onAccept(row: ImportCandidate, button: HTMLElement | null) {
     const categoryId = categoryFor(row.id)
     if (!categoryId) {
       setError('Create an expense category before accepting imported charges.')
       return
     }
-    setRowBusy(row.id)
-    setError(null)
-    try {
-      await importApi.acceptImport(row.id, categoryId)
-      touchedIds.current.delete(row.id)
-      setLastCategory(categoryId)
-      await loadInbox()
-      onLedgerChange()
-    } catch (e) {
-      setError(e instanceof ApiError ? e.detail : 'Could not accept that row')
-    } finally {
-      setRowBusy(null)
-    }
+    void resolveRow(
+      row,
+      button,
+      () => importApi.acceptImport(row.id, categoryId),
+      {
+        ledger: true,
+        failure: 'Could not accept that row',
+        onSuccess: () => setLastCategory(categoryId),
+      },
+    )
   }
 
-  async function onSkip(row: ImportCandidate) {
-    setRowBusy(row.id)
-    setError(null)
-    try {
-      await importApi.skipImport(row.id)
-      touchedIds.current.delete(row.id)
-      setInbox((items) => items.filter((i) => i.id !== row.id))
-    } catch (e) {
-      setError(e instanceof ApiError ? e.detail : 'Could not skip that row')
-    } finally {
-      setRowBusy(null)
-    }
+  function onSkip(row: ImportCandidate, button: HTMLElement | null) {
+    void resolveRow(row, button, () => importApi.skipImport(row.id), {
+      ledger: false,
+      failure: 'Could not skip that row',
+    })
   }
 
-  async function onMerge(row: ImportCandidate) {
-    setRowBusy(row.id)
-    setError(null)
-    try {
-      await importApi.mergeImport(row.id, row.matched_transaction?.id)
-      touchedIds.current.delete(row.id)
-      await loadInbox()
-      onLedgerChange()
-    } catch (e) {
-      setError(e instanceof ApiError ? e.detail : 'Could not merge that row')
-    } finally {
-      setRowBusy(null)
-    }
+  function onMerge(row: ImportCandidate, button: HTMLElement | null) {
+    void resolveRow(
+      row,
+      button,
+      () => importApi.mergeImport(row.id, row.matched_transaction?.id),
+      { ledger: true, failure: 'Could not merge that row' },
+    )
   }
 
   const sourceLabel =
@@ -439,16 +533,15 @@ export function CsvImportPanel({
                             <button
                               type="button"
                               className="btn tiny primary"
-                              disabled={rowBusy === row.id}
-                              onClick={() => void onMerge(row)}
+                              onClick={(e) => onMerge(row, e.currentTarget)}
                             >
                               Merge
                             </button>
                             <button
                               type="button"
                               className="btn tiny"
-                              disabled={rowBusy === row.id}
-                              onClick={() => void onAccept(row)}
+                              disabled={!categoryFor(row.id)}
+                              onClick={(e) => onAccept(row, e.currentTarget)}
                             >
                               Keep both
                             </button>
@@ -457,8 +550,8 @@ export function CsvImportPanel({
                           <button
                             type="button"
                             className="btn tiny primary"
-                            disabled={rowBusy === row.id || !categoryFor(row.id)}
-                            onClick={() => void onAccept(row)}
+                            disabled={!categoryFor(row.id)}
+                            onClick={(e) => onAccept(row, e.currentTarget)}
                           >
                             Accept
                           </button>
@@ -466,8 +559,7 @@ export function CsvImportPanel({
                         <button
                           type="button"
                           className="btn tiny ghost"
-                          disabled={rowBusy === row.id}
-                          onClick={() => void onSkip(row)}
+                          onClick={(e) => onSkip(row, e.currentTarget)}
                         >
                           Skip
                         </button>

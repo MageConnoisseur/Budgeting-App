@@ -99,38 +99,27 @@ def _suggest_from_issuer_history(
     label = (issuer_category or "").strip()
     if not label:
         return None
-    rows = db.scalars(
-        select(ImportCandidate)
-        .where(
-            ImportCandidate.user_id == user.id,
-            func.lower(ImportCandidate.issuer_category) == label.lower(),
-            ImportCandidate.status.in_(
-                [
-                    ImportCandidateStatus.accepted.value,
-                    ImportCandidateStatus.merged.value,
-                ]
-            ),
-            ImportCandidate.category_id.is_not(None),
-        )
-        .order_by(ImportCandidate.updated_at.desc())
-        .limit(80)
-    ).all()
-    usable: list[UUID] = []
-    seen: dict[UUID, UUID | None] = {}
-    for row in rows:
-        if row.category_id not in seen:
-            seen[row.category_id] = _usable_expense_id(db, user, row.category_id)
-        found = seen[row.category_id]
-        if found is not None:
-            usable.append(found)
-    if not usable:
-        return None
-    counts = Counter(usable)
-    top = max(counts.values())
-    for category_id in usable:
-        if counts[category_id] == top:
-            return category_id
-    return None
+    rows = list(
+        db.scalars(
+            select(ImportCandidate)
+            .where(
+                ImportCandidate.user_id == user.id,
+                func.lower(ImportCandidate.issuer_category) == label.lower(),
+                ImportCandidate.status.in_(
+                    [
+                        ImportCandidateStatus.accepted.value,
+                        ImportCandidateStatus.merged.value,
+                    ]
+                ),
+                ImportCandidate.category_id.is_not(None),
+            )
+            .order_by(ImportCandidate.updated_at.desc())
+            .limit(80)
+        ).all()
+    )
+    return _top_usable_category(
+        rows, lambda category_id: _usable_expense_id(db, user, category_id)
+    )
 
 
 def _suggest_from_issuer_label(
@@ -150,12 +139,228 @@ def _suggest_from_issuer_label(
     )
 
 
+@dataclass
+class _SuggestCache:
+    """Prefetched suggestion inputs for one inbox pass.
+
+    A key that is present, even when the value is None, is a finished answer.
+    """
+
+    rules: dict[str, MerchantRule | None]
+    prev: dict[str, ImportCandidate | None]
+    tracker: dict[str, UUID | None]
+    usable: dict[UUID, UUID | None]
+    issuer_hist: dict[str, UUID | None]
+    label: dict[str, UUID | None]
+
+
+def _top_usable_category(
+    rows: list[ImportCandidate],
+    usable_of,
+) -> UUID | None:
+    usable: list[UUID] = []
+    seen: dict[UUID, UUID | None] = {}
+    for row in rows:
+        if row.category_id is None:
+            continue
+        if row.category_id not in seen:
+            seen[row.category_id] = usable_of(row.category_id)
+        found = seen[row.category_id]
+        if found is not None:
+            usable.append(found)
+    if not usable:
+        return None
+    counts = Counter(usable)
+    top = max(counts.values())
+    for category_id in usable:
+        if counts[category_id] == top:
+            return category_id
+    return None
+
+
+def _usable_from_cache(
+    db: Session,
+    user: User,
+    category_id: UUID | None,
+    cache: _SuggestCache | None,
+) -> UUID | None:
+    if category_id is None:
+        return None
+    if cache is not None and category_id in cache.usable:
+        return cache.usable[category_id]
+    found = _usable_expense_id(db, user, category_id)
+    if cache is not None:
+        cache.usable[category_id] = found
+    return found
+
+
+def _load_usable_categories(
+    db: Session, user: User, category_ids: set[UUID]
+) -> dict[UUID, UUID | None]:
+    if not category_ids:
+        return {}
+    cats = db.scalars(
+        select(Category).where(
+            Category.id.in_(category_ids),
+            Category.user_id == user.id,
+        )
+    ).all()
+    by_id = {cat.id: cat for cat in cats}
+    usable: dict[UUID, UUID | None] = {}
+    for category_id in category_ids:
+        cat = by_id.get(category_id)
+        if (
+            cat is not None
+            and not cat.archived
+            and cat.kind == CategoryKind.expense.value
+        ):
+            usable[category_id] = category_id
+        else:
+            usable[category_id] = None
+    return usable
+
+
+def _build_suggest_cache(
+    db: Session, user: User, items: list[ImportCandidate]
+) -> _SuggestCache:
+    """Load suggestion inputs in a handful of queries instead of one per row."""
+    keys = sorted({(c.merchant_key or "").strip() for c in items if (c.merchant_key or "").strip()})
+    labels = sorted(
+        {(c.issuer_category or "").strip() for c in items if (c.issuer_category or "").strip()}
+    )
+    cache = _SuggestCache(
+        rules={key: None for key in keys},
+        prev={key: None for key in keys},
+        tracker={key: None for key in keys},
+        usable={},
+        issuer_hist={},
+        label={},
+    )
+    if keys:
+        for rule in db.scalars(
+            select(MerchantRule).where(
+                MerchantRule.user_id == user.id,
+                MerchantRule.merchant_key.in_(keys),
+            )
+        ).all():
+            cache.rules[rule.merchant_key] = rule
+        prev_rows = db.scalars(
+            select(ImportCandidate)
+            .where(
+                ImportCandidate.user_id == user.id,
+                ImportCandidate.merchant_key.in_(keys),
+                ImportCandidate.status.in_(
+                    [
+                        ImportCandidateStatus.accepted.value,
+                        ImportCandidateStatus.merged.value,
+                    ]
+                ),
+                ImportCandidate.category_id.is_not(None),
+            )
+            .distinct(ImportCandidate.merchant_key)
+            .order_by(
+                ImportCandidate.merchant_key, ImportCandidate.updated_at.desc()
+            )
+        ).all()
+        for row in prev_rows:
+            cache.prev[row.merchant_key] = row
+
+    hist_by_label: dict[str, list[ImportCandidate]] = {
+        label.lower(): [] for label in labels
+    }
+    if labels:
+        rank = func.row_number().over(
+            partition_by=func.lower(ImportCandidate.issuer_category),
+            order_by=ImportCandidate.updated_at.desc(),
+        )
+        ranked = (
+            select(ImportCandidate.id.label("id"), rank.label("rn"))
+            .where(
+                ImportCandidate.user_id == user.id,
+                func.lower(ImportCandidate.issuer_category).in_(
+                    [label.lower() for label in labels]
+                ),
+                ImportCandidate.status.in_(
+                    [
+                        ImportCandidateStatus.accepted.value,
+                        ImportCandidateStatus.merged.value,
+                    ]
+                ),
+                ImportCandidate.category_id.is_not(None),
+            )
+            .subquery()
+        )
+        hist_rows = db.scalars(
+            select(ImportCandidate)
+            .join(ranked, ImportCandidate.id == ranked.c.id)
+            .where(ranked.c.rn <= 80)
+        ).all()
+        for row in hist_rows:
+            label_key = (row.issuer_category or "").strip().lower()
+            bucket = hist_by_label.get(label_key)
+            if bucket is not None:
+                bucket.append(row)
+
+    category_ids: set[UUID] = set()
+    for rule in cache.rules.values():
+        if rule is not None and rule.category_id is not None:
+            category_ids.add(rule.category_id)
+    for prev in cache.prev.values():
+        if prev is not None and prev.category_id is not None:
+            category_ids.add(prev.category_id)
+    for group in hist_by_label.values():
+        for row in group:
+            if row.category_id is not None:
+                category_ids.add(row.category_id)
+    cache.usable = _load_usable_categories(db, user, category_ids)
+
+    for label_key, group in hist_by_label.items():
+        group.sort(key=lambda row: row.updated_at, reverse=True)
+        cache.issuer_hist[label_key] = _top_usable_category(
+            group[:80], lambda category_id: cache.usable.get(category_id)
+        )
+
+    expense_pairs: list[tuple[UUID, str]] | None = None
+    if labels:
+        expense_pairs = [
+            (cat.id, cat.name)
+            for cat in db.scalars(
+                select(Category)
+                .where(
+                    Category.user_id == user.id,
+                    Category.kind == CategoryKind.expense.value,
+                    Category.archived.is_(False),
+                )
+                .order_by(Category.sort_order, Category.name)
+            ).all()
+        ]
+        for label in labels:
+            cache.label[label.lower()] = best_category_for_issuer_label(
+                label, expense_pairs
+            )
+
+    for key in keys:
+        rule = cache.rules.get(key)
+        if rule is not None and cache.usable.get(rule.category_id):
+            continue
+        prev = cache.prev.get(key)
+        if (
+            prev is not None
+            and prev.category_id is not None
+            and cache.usable.get(prev.category_id)
+        ):
+            continue
+        cache.tracker[key] = _suggest_from_tracker(db, user, key)
+    return cache
+
+
 def suggest_category(
     db: Session,
     user: User,
     *,
     merchant_key: str,
     issuer_category: str | None,
+    cache: _SuggestCache | None = None,
 ) -> CategorySuggestion | None:
     """Prefill ladder: same merchant, then issuer-category history, then label.
 
@@ -166,40 +371,62 @@ def suggest_category(
     """
     key = (merchant_key or "").strip()
     if key:
-        rule = _merchant_rule(db, user, key)
-        found = _usable_expense_id(db, user, rule.category_id if rule else None)
-        if found:
-            return CategorySuggestion(found, "merchant")
-
-        prev = db.scalar(
-            select(ImportCandidate)
-            .where(
-                ImportCandidate.user_id == user.id,
-                ImportCandidate.merchant_key == key,
-                ImportCandidate.status.in_(
-                    [
-                        ImportCandidateStatus.accepted.value,
-                        ImportCandidateStatus.merged.value,
-                    ]
-                ),
-                ImportCandidate.category_id.is_not(None),
-            )
-            .order_by(ImportCandidate.updated_at.desc())
-            .limit(1)
+        if cache is not None and key in cache.rules:
+            rule = cache.rules[key]
+        else:
+            rule = _merchant_rule(db, user, key)
+        found = _usable_from_cache(
+            db, user, rule.category_id if rule else None, cache
         )
-        found = _usable_expense_id(db, user, prev.category_id if prev else None)
         if found:
             return CategorySuggestion(found, "merchant")
 
-        found = _usable_expense_id(db, user, _suggest_from_tracker(db, user, key))
+        if cache is not None and key in cache.prev:
+            prev = cache.prev[key]
+        else:
+            prev = db.scalar(
+                select(ImportCandidate)
+                .where(
+                    ImportCandidate.user_id == user.id,
+                    ImportCandidate.merchant_key == key,
+                    ImportCandidate.status.in_(
+                        [
+                            ImportCandidateStatus.accepted.value,
+                            ImportCandidateStatus.merged.value,
+                        ]
+                    ),
+                    ImportCandidate.category_id.is_not(None),
+                )
+                .order_by(ImportCandidate.updated_at.desc())
+                .limit(1)
+            )
+        found = _usable_from_cache(
+            db, user, prev.category_id if prev else None, cache
+        )
         if found:
             return CategorySuggestion(found, "merchant")
 
-    found = _suggest_from_issuer_history(db, user, issuer_category)
+        if cache is not None and key in cache.tracker:
+            tracked = cache.tracker[key]
+        else:
+            tracked = _suggest_from_tracker(db, user, key)
+        found = _usable_from_cache(db, user, tracked, cache)
+        if found:
+            return CategorySuggestion(found, "merchant")
+
+    label = (issuer_category or "").strip()
+    label_key = label.lower()
+    if label and cache is not None and label_key in cache.issuer_hist:
+        found = cache.issuer_hist[label_key]
+    else:
+        found = _suggest_from_issuer_history(db, user, issuer_category)
     if found:
         return CategorySuggestion(found, "issuer")
 
-    found = _suggest_from_issuer_label(db, user, issuer_category)
+    if label and cache is not None and label_key in cache.label:
+        found = cache.label[label_key]
+    else:
+        found = _suggest_from_issuer_label(db, user, issuer_category)
     if found:
         return CategorySuggestion(found, "label")
     return None
@@ -264,9 +491,32 @@ def remember_merchant_category(
             ImportCandidate.status == ImportCandidateStatus.pending.value,
         )
     ).all()
+    if not siblings:
+        return
+    # One lookup for every sibling payee. Doing this per row made Merge and
+    # Keep both wait on a query for each pending charge that shares the label.
+    sibling_keys = list({cand.merchant_key for cand in siblings})
+    rules_by_key = {
+        rule.merchant_key: rule
+        for rule in db.scalars(
+            select(MerchantRule).where(
+                MerchantRule.user_id == user.id,
+                MerchantRule.merchant_key.in_(sibling_keys),
+            )
+        ).all()
+    }
+    usable = _load_usable_categories(
+        db,
+        user,
+        {
+            rule.category_id
+            for rule in rules_by_key.values()
+            if rule.category_id is not None
+        },
+    )
     for cand in siblings:
-        own = _merchant_rule(db, user, cand.merchant_key)
-        own_id = _usable_expense_id(db, user, own.category_id if own else None)
+        own = rules_by_key.get(cand.merchant_key)
+        own_id = usable.get(own.category_id) if own is not None else None
         next_id = own_id or category_id
         if cand.category_id != next_id:
             cand.category_id = next_id
@@ -280,6 +530,9 @@ def _suggestion_cache_key(merchant_key: str, issuer_category: str | None) -> tup
 def _fill_suggested_categories(
     db: Session, user: User, items: list[ImportCandidate]
 ) -> None:
+    if not items:
+        return
+    loaded = _build_suggest_cache(db, user, items)
     cache: dict[tuple[str, str], CategorySuggestion | None] = {}
     for cand in items:
         key = _suggestion_cache_key(cand.merchant_key, cand.issuer_category)
@@ -289,6 +542,7 @@ def _fill_suggested_categories(
                 user,
                 merchant_key=cand.merchant_key,
                 issuer_category=cand.issuer_category,
+                cache=loaded,
             )
         sug = cache[key]
         if cand.category_id is None and sug is not None:
@@ -513,8 +767,8 @@ def commit_import(
     return db.scalar(select(ImportBatch).where(ImportBatch.id == batch.id))  # type: ignore[return-value]
 
 
-def list_pending(db: Session, user: User) -> list[ImportCandidate]:
-    items = list(
+def _pending_rows(db: Session, user: User) -> list[ImportCandidate]:
+    return list(
         db.scalars(
             select(ImportCandidate)
             .options(
@@ -527,36 +781,38 @@ def list_pending(db: Session, user: User) -> list[ImportCandidate]:
                 ImportCandidate.user_id == user.id,
                 ImportCandidate.status == ImportCandidateStatus.pending.value,
             )
-            .order_by(ImportCandidate.trans_date.desc(), ImportCandidate.created_at.desc())
+            .order_by(
+                ImportCandidate.trans_date.desc(), ImportCandidate.created_at.desc()
+            )
         )
         .unique()
         .all()
     )
-    if items:
-        _apply_matches(db, user, items)
-        _fill_suggested_categories(db, user, items)
-        db.commit()
-        items = list(
-            db.scalars(
-                select(ImportCandidate)
-                .options(
-                    joinedload(ImportCandidate.category),
-                    joinedload(ImportCandidate.matched_transaction).joinedload(
-                        Transaction.category
-                    ),
-                )
-                .where(
-                    ImportCandidate.user_id == user.id,
-                    ImportCandidate.status == ImportCandidateStatus.pending.value,
-                )
-                .order_by(
-                    ImportCandidate.trans_date.desc(), ImportCandidate.created_at.desc()
-                )
-            )
-            .unique()
-            .all()
-        )
-        _fill_suggested_categories(db, user, items)
+
+
+def _pending_signature(
+    items: list[ImportCandidate],
+) -> list[tuple[UUID, UUID | None, str, UUID | None]]:
+    return [
+        (row.id, row.matched_transaction_id, row.match_kind, row.category_id)
+        for row in items
+    ]
+
+
+def list_pending(db: Session, user: User) -> list[ImportCandidate]:
+    items = _pending_rows(db, user)
+    if not items:
+        return items
+    before = _pending_signature(items)
+    _apply_matches(db, user, items)
+    _fill_suggested_categories(db, user, items)
+    if _pending_signature(items) == before:
+        # Matches and categories were already current. Skip the write and the
+        # second read so reviewing the inbox does not rewrite every row.
+        return items
+    db.commit()
+    items = _pending_rows(db, user)
+    _fill_suggested_categories(db, user, items)
     return items
 
 

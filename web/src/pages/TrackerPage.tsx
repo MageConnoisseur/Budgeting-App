@@ -94,9 +94,14 @@ export function TrackerPage() {
   const selectedSavingsIsBucket =
     !selectedSavings || isSavingsBucket(selectedSavings)
 
-  const load = useCallback(async () => {
-    setLoading(true)
-    setError(null)
+  const loadGen = useRef(0)
+  const load = useCallback(async (mode?: 'silent') => {
+    const silent = mode === 'silent'
+    const gen = ++loadGen.current
+    if (!silent) {
+      setLoading(true)
+      setError(null)
+    }
     try {
       const list = await txApi.listTransactions({
         q: q || undefined,
@@ -109,12 +114,14 @@ export function TrackerPage() {
         limit: PAGE_SIZE,
         offset,
       })
+      if (gen !== loadGen.current) return
       setItems(list.items)
       setTotal(list.total)
     } catch (e) {
+      if (gen !== loadGen.current) return
       setError(e instanceof ApiError ? e.detail : 'Failed to load transactions')
     } finally {
-      setLoading(false)
+      if (gen === loadGen.current) setLoading(false)
     }
   }, [q, kind, categoryId, dateFrom, dateTo, sortBy, sortDir, offset])
 
@@ -461,8 +468,7 @@ export function TrackerPage() {
       <CsvImportPanel
         categories={categories}
         onLedgerChange={() => {
-          setOffset(0)
-          void load()
+          void load('silent')
         }}
       />
 
